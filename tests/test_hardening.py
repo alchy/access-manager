@@ -323,3 +323,199 @@ def test_url_control_parameters_do_not_reach_the_audit_links(prihlaseny_klient):
     telo = klient.get("/audit/apps?_external=1&_scheme=javascript").get_data(
         as_text=True)
     assert 'href="http' not in telo and 'href="javascript' not in telo
+
+
+# == revize bezpecnosti: registr relaci, podcesta /access, atomicky zapis ==
+
+
+def test_logged_out_cookie_is_rejected_on_replay(prostredi, tmp_path):
+    """Kopie podepsane cookie nesmi po /logout dal cist ani zapisovat."""
+    from helpers import admin_kody
+
+    prvni, druhy = admin_kody(tmp_path / "data")
+    odpoved = prostredi.post(
+        "/login",
+        data={"realm": REALM, "jmeno": "jindrich", "kod1": prvni, "kod2": druhy},
+    )
+    assert odpoved.status_code == 302
+    set_cookie = odpoved.headers.get("Set-Cookie", "")
+    hodnota = set_cookie.split(";", 1)[0].split("=", 1)[1]
+
+    with prostredi.session_transaction() as relace:
+        csrf = relace["csrf"]
+
+    assert prostredi.post("/logout", data={"csrf": csrf}).status_code == 302
+
+    # Druhy klient nasadi zkopirovanou starou cookie pred odhlasenim.
+    utocnik = prostredi.application.test_client()
+    utocnik.set_cookie("session", hodnota)
+    pokus = utocnik.get("/users")
+    assert pokus.status_code == 302
+    assert pokus.headers["Location"].endswith("/login")
+
+
+def test_idle_console_session_expires_and_audits(
+    prihlaseny_klient, tmp_path, monkeypatch,
+):
+    """Necinna relace konzole po 15 minutach vyprsi a zapise se do auditu."""
+    import access_manager.konzole.app as konzole_app
+
+    klient, _ = prihlaseny_klient
+    zaklad = konzole_app._session_now()
+    monkeypatch.setattr(
+        konzole_app,
+        "_session_now",
+        lambda: zaklad + konzole_app.SESSION_IDLE_TIMEOUT_S + 5,
+    )
+    odpoved = klient.get("/users")
+    assert odpoved.status_code == 302
+    assert odpoved.headers["Location"].endswith("/login")
+    udalosti = read_events(koren(tmp_path / "data"), kind="session")
+    assert any(
+        u.get("op") == "expired" and u.get("reason") == "idle_timeout"
+        for u in udalosti
+    )
+
+
+def test_console_behind_trusted_forwarded_prefix_mounts_under_subpath(tmp_path):
+    """V single-origin rezimu (X-Forwarded-Prefix: /access) konzole generuje
+    odkazy, presmerovani /lang i cestu session cookie pod `/access`."""
+    from helpers import admin_kody
+
+    from access_manager.konzole.app import create_console_app
+
+    zapis(tmp_path / "conf.d", "service.json", {
+        "data": str(tmp_path / "data"),
+        "trusted_proxies": ["127.0.0.1"],
+        "hops": 1,
+    })
+    zapis(tmp_path / "conf.d" / "realms", f"{REALM}.json",
+          {"name": REALM, "admins": ["jindrich"]})
+    Admin.local(tmp_path / "data", realm=REALM).add_admin("jindrich")
+
+    app = create_console_app(load_config(tmp_path / "conf.d"))
+    app.config["TESTING"] = True
+    klient = app.test_client()
+    proxy_env = {"REMOTE_ADDR": "127.0.0.1"}
+    proxy_hdr = {
+        "X-Forwarded-Prefix": "/access",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-For": "198.51.100.25",
+    }
+
+    login_get = klient.get("/login", headers=proxy_hdr, environ_base=proxy_env)
+    assert login_get.status_code == 200
+    html = login_get.get_data(as_text=True)
+    assert 'action="/access/login"' in html
+    assert 'src="/access/static/code.js"' in html
+    assert "198.51.100.25" in html
+
+    prvni, druhy = admin_kody(tmp_path / "data")
+    login_post = klient.post(
+        "/login",
+        data={"realm": REALM, "jmeno": "jindrich", "kod1": prvni, "kod2": druhy},
+        headers=proxy_hdr,
+        environ_base=proxy_env,
+    )
+    assert login_post.status_code == 302
+    assert login_post.headers["Location"].endswith("/access/")
+    assert "Path=/access" in login_post.headers.get("Set-Cookie", "")
+
+    lang_resp = klient.get(
+        "/lang?to=en&next=%2Fgroups%3Fgroup%3Ducetni",
+        headers=proxy_hdr,
+        environ_base=proxy_env,
+    )
+    assert lang_resp.status_code == 302
+    assert lang_resp.headers["Location"] == "/access/groups?group=ucetni"
+
+    # Neduveryhodny peer nesmi podvrhnout X-Forwarded-Prefix.
+    cizi = klient.get(
+        "/login",
+        headers={"X-Forwarded-Prefix": "/evil"},
+        environ_base={"REMOTE_ADDR": "203.0.113.77"},
+    )
+    assert 'action="/evil/login"' not in cizi.get_data(as_text=True)
+
+
+def test_resolve_origin_rejects_malformed_ip_in_forwarded_header(tmp_path):
+    """Neplatna IP v X-Forwarded-For spadne zpatky na peer."""
+    from access_manager.origin import resolve_origin
+
+    zapis(tmp_path / "conf.d", "service.json", {
+        "data": str(tmp_path / "data"),
+        "trusted_proxies": ["127.0.0.1"],
+        "hops": 1,
+    })
+    cfg = load_config(tmp_path / "conf.d")
+    env = {
+        "REMOTE_ADDR": "127.0.0.1",
+        "HTTP_X_FORWARDED_FOR": "neni-ip-adresa",
+    }
+    assert resolve_origin(env, cfg) == "127.0.0.1"
+
+
+def test_remote_store_rejects_dot_segments_locally(api):
+    """RemoteStore.user('.') a group('..') musi selhat na ValueError, ne
+    znormalizovat URL na /v1/users."""
+    import httpx
+
+    from access_manager.remote import RemoteStore
+
+    klient, hlavicky = api
+    klic = hlavicky["Authorization"].split(" ", 1)[1]
+    remote = RemoteStore(
+        "http://127.0.0.1", klic,
+        transport=httpx.WSGITransport(app=klient.application),
+    )
+    for spatne in (".", "..", "a/b", ""):
+        with pytest.raises(ValueError):
+            remote.user(spatne)
+        with pytest.raises(ValueError):
+            remote.group(spatne)
+
+
+def test_empty_secret_can_be_repaired_and_last_paired_admin_is_guarded(tmp_path):
+    """Prazdny totp.secret lze opravit pres pair() a jediny funkcni spravce
+    nesmi odebrat sam sebe, kdyz ma druhy spravce odvolany token."""
+    admin = Admin.local(tmp_path / "data", realm=REALM)
+    admin.add_user("hana")
+    tajemstvi_hany = koren(tmp_path / "data") / "user-hana" / "totp.secret"
+    tajemstvi_hany.write_text("", encoding="utf-8")
+    # Drive pair() selhalo na 'uz tajemstvi ma', ackoli 0-bajtovy soubor neoveroval.
+    zavedeni = admin.pair("hana")
+    assert zavedeni.principal == "user:hana"
+    assert len(tajemstvi_hany.read_text(encoding="utf-8").strip()) >= 16
+
+    admin.add_admin("jindrich")
+    admin.add_admin("marie")
+    admin.revoke_admin_credential("marie")
+    with pytest.raises(ValueError, match="posledni spravce"):
+        admin.remove_admin("jindrich")
+    with pytest.raises(ValueError, match="posledni spravce"):
+        admin.revoke_admin_credential("jindrich")
+
+
+def test_component_name_rejects_slashes_and_overlong_names(tmp_path):
+    admin = Admin.local(tmp_path / "data", realm=REALM)
+    for spatne in ("app/sub", "app\\sub", ".", "..", "a" * 129):
+        with pytest.raises(ValueError):
+            admin.register_component(spatne)
+
+
+def test_api_returns_json_errors_and_readyz_hides_host_paths(tmp_path):
+    zapis(tmp_path / "conf.d", "service.json", {"data": str(tmp_path / "data")})
+    zapis(tmp_path / "conf.d" / "realms", "chybi.json",
+          {"name": "chybi", "admins": []})
+    app = create_app(load_config(tmp_path / "conf.d"))
+    klient = app.test_client()
+    ready = klient.get("/readyz")
+    assert ready.status_code == 503
+    assert str(tmp_path) not in ready.get_data(as_text=True)
+
+    # 404 na neexistujici ceste s platnym klicem musi byt JSON, ne HTML.
+    Admin.local(tmp_path / "data", realm="chybi").add_group("g")
+    klic = Admin.local(tmp_path / "data", realm="chybi").register_component("wb")
+    r404 = klient.get("/v1/neexistuje", headers={"Authorization": f"Bearer {klic}"})
+    assert r404.status_code == 404
+    assert r404.get_json() == {"error": "not_found"}

@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from urllib.parse import quote, urlparse
 
-from .principals import Group, User
+from .principals import Group, User, check_identity, check_name
 from .verdicts import Verdict
 
 #: Kam smi jit http:// bez TLS - jen misto, kam nikdo cizi nedosahne.
@@ -20,6 +20,9 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 #: Jak dlouho plati zapamatovany `user()`, kdyz se generace realmu nehnula.
 _USER_CACHE_TTL_S = 5.0
+
+#: Strop polozek v `user()` cache (proti neomezenemu rustu pri scanu jmen).
+_USER_CACHE_MAX = 2048
 
 
 def _require_remote():
@@ -94,14 +97,14 @@ class RemoteStore:
             **client_kwargs,
         )
 
-        verze = self._request("GET", "/v1/version").json()
+        verze = self._json(self._request("GET", "/v1/version"))
         major = str(verze.get("api", "")).split(".")[0]
         if major != "1":
             raise RuntimeError(
                 f"nepodporovana verze API sluzby: {verze.get('api')!r}"
             )
 
-        kdo = self._request("GET", "/v1/whoami").json()
+        kdo = self._json(self._request("GET", "/v1/whoami"))
         self.component = kdo["component"]
         self.realm_name = kdo["realm"]
         self.key_id = kdo["key_id"]
@@ -113,22 +116,54 @@ class RemoteStore:
                 f"{self.realm_name!r}"
             )
 
-    def _request(self, method: str, path: str, *, json=None):
+    @staticmethod
+    def _json(odpoved) -> dict:
+        """Bezpecne precte JSON odpoved; HTML/text od proxy prelozi na RuntimeError."""
+        try:
+            data = odpoved.json()
+        except ValueError as chyba:
+            raise RuntimeError(
+                f"sluzba nevratila platny JSON (HTTP {odpoved.status_code})"
+            ) from chyba
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                f"neocekavany tvar JSON odpovedi (HTTP {odpoved.status_code})"
+            )
+        return data
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json=None,
+        retry_read_timeout: bool = True,
+    ):
         """GET/POST s retry na sitove chyby a 5xx, do `deadline` sekund celkem.
 
-        401/403 se neopakuji - to neni vypadek site, ale odmitnuti, a klic
-        se do zpravy vyjimky nikdy nedostane.
+        401/403/429 se neopakuji - to neni vypadek site, ale odmitnuti/limit,
+        a klic se do zpravy vyjimky nikdy nedostane. U jednorazoveho TOTP
+        (`retry_read_timeout=False`) se neopakuje ani `ReadTimeout`, protoze
+        server uz mohl casovy krok spotrebovat.
         """
         limit = time.monotonic() + self._deadline
         attempt = 0
         while True:
             try:
                 odpoved = self._client.request(method, path, json=json)
+            except self._httpx.ReadTimeout as chyba:
+                if not retry_read_timeout:
+                    raise RuntimeError(
+                        f"pozadavek vyprsel pri cteni odpovedi: {chyba}"
+                    ) from chyba
+                duvod = chyba
             except self._httpx.TransportError as chyba:
                 duvod = chyba
             else:
                 if odpoved.status_code in (401, 403):
                     raise RuntimeError(f"pristup odmitnut ({odpoved.status_code})")
+                if odpoved.status_code == 429:
+                    raise RuntimeError("prilis mnoho pozadavku (429)")
                 if odpoved.status_code < 500:
                     return odpoved
                 duvod = f"server vratil {odpoved.status_code}"
@@ -184,13 +219,15 @@ class RemoteStore:
         telo = {"username": username, "credentials": credentials, "purpose": purpose}
         if client_origin is not None:
             telo["client_origin"] = client_origin
-        odpoved = self._request("POST", "/v1/authenticate", json=telo)
+        odpoved = self._request(
+            "POST", "/v1/authenticate", json=telo, retry_read_timeout=False,
+        )
         if odpoved.status_code == 400:
             raise RuntimeError(
                 "authenticate: sluzba odmitla pozadavek jako spatny "
                 "(chyba volajiciho - spatny tvar ucelu nebo chybejici pole)"
             )
-        data = odpoved.json()
+        data = self._json(odpoved)
         gen = data.get("gen")
         self._observe_gen(gen)
         return Verdict(
@@ -206,6 +243,7 @@ class RemoteStore:
     def user(self, name: str) -> User | None:
         """Clovek s plochym uzaverem principalu. Kratce cachovano - viz
         `_USER_CACHE_TTL_S` a `_observe_gen`."""
+        name = check_identity(name)
         zaznam = self._user_cache.get(name)
         if zaznam is not None:
             hodnota, gen, ulozeno = zaznam
@@ -216,7 +254,7 @@ class RemoteStore:
         odpoved = self._request("GET", f"/v1/users/{quote(name, safe='')}")
         if odpoved.status_code == 400:
             raise ValueError(f"neplatne jmeno {name!r}")
-        data = odpoved.json()
+        data = self._json(odpoved)
         if not data.get("exists"):
             hodnota = None
         else:
@@ -226,22 +264,25 @@ class RemoteStore:
                 enabled=data["enabled"],
                 principals=frozenset(data.get("principals", ())),
             )
+        if len(self._user_cache) >= _USER_CACHE_MAX and name not in self._user_cache:
+            self._user_cache.pop(next(iter(self._user_cache)))
         self._user_cache[name] = (hodnota, self._known_gen, time.monotonic())
         return hodnota
 
     def users(self) -> list[str]:
-        return self._request("GET", "/v1/users").json()["users"]
+        return self._json(self._request("GET", "/v1/users"))["users"]
 
     def groups(self) -> list[str]:
-        return self._request("GET", "/v1/groups").json()["groups"]
+        return self._json(self._request("GET", "/v1/groups"))["groups"]
 
     def group(self, name: str) -> Group | None:
         """Skupina TAK, JAK JE NAPSANA - `includes` bez prefixu `group:`,
         zrcadleni `group_to_wire`, ktery ho na drat prida."""
+        name = check_name(name)
         odpoved = self._request("GET", f"/v1/groups/{quote(name, safe='')}")
         if odpoved.status_code == 400:
             raise ValueError(f"neplatne jmeno skupiny {name!r}")
-        data = odpoved.json()
+        data = self._json(odpoved)
         if not data.get("exists"):
             return None
         return Group(
@@ -258,12 +299,14 @@ class RemoteStore:
         odpoved = self._request(
             "POST", "/v1/principals/check", json={"principals": list(names)},
         )
-        return odpoved.json()["unknown"]
+        if odpoved.status_code == 400:
+            raise ValueError("neplatny seznam principalu")
+        return self._json(odpoved)["unknown"]
 
     def generation(self) -> int:
         """Cislo generace realmu - i tahle odpoved cisti `user()` cache,
         kdyz je vyssi nez znama (viz `_observe_gen`)."""
-        gen = self._request("GET", "/v1/generation").json()["gen"]
+        gen = self._json(self._request("GET", "/v1/generation"))["gen"]
         self._observe_gen(gen)
         return gen
 
@@ -277,7 +320,7 @@ class RemoteStore:
         odpoved = self._client.get("/readyz")
         if odpoved.status_code == 200:
             return None
-        telo = odpoved.json()
+        telo = self._json(odpoved)
         reasons = telo.get("reasons") or {}
         if reasons:
             return "; ".join(

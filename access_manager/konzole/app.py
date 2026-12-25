@@ -13,6 +13,8 @@ from __future__ import annotations
 import functools
 import re
 import secrets
+import threading
+import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -21,7 +23,7 @@ from .. import log
 from ..audit import odpovida, read_events, recent_by
 from ..config import ServiceConfig, throttle_kwargs
 from ..files import FileStore
-from ..origin import resolve_origin
+from ..origin import is_trusted_proxy, resolve_origin
 from ..principals import AUTOMATIC_GROUPS, check_identity, check_name, check_realm
 from ..realms import realm_root
 from . import audit_views, preklady
@@ -29,6 +31,147 @@ from . import audit_views, preklady
 #: Sablony jsou soucasti balicku - Flask by je jinak hledal relativne k cwd,
 #: ktery se pri spusteni sluzby muze lisit od umisteni modulu.
 _TEMPLATES = Path(__file__).parent / "templates"
+
+#: Stropy relaci v pameti procesu konzole (odhlasi po necinnosti i na tvrdo).
+SESSION_IDLE_TIMEOUT_S = 15 * 60
+SESSION_ABSOLUTE_TIMEOUT_S = 8 * 60 * 60
+MAX_CONSOLE_SESSIONS = 256
+CONSOLE_MAX_CONTENT_LENGTH = 64 * 1024
+
+#: Bezpecny prefix cesty z X-Forwarded-Prefix (napr. `/access`).
+_SAFE_PREFIX = re.compile(r"^/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
+_SAFE_HOST = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,255}$")
+
+
+def _session_now() -> float:
+    """Monotonicky cas pro platnost relace konzole (testy ho umi posunout)."""
+    return time.monotonic()
+
+
+class SessionRegistry:
+    """Serverovy registr aktivnich relaci konzole v pameti procesu.
+
+    Samotna podepsana cookie po `/logout` nezanikne - kdo si ji zkopiroval,
+    mohl s ni cist i zapisovat az do restartu sluzby. Registr navic hlida
+    necinnost (15 min) a celkovou dobu prihlaseni (8 h). Pri SIGHUP reloadu
+    se prenasi spolu se `secret_key`, pri restartu procesu zanika cely.
+    """
+
+    def __init__(
+        self,
+        *,
+        idle_s: int = SESSION_IDLE_TIMEOUT_S,
+        absolute_s: int = SESSION_ABSOLUTE_TIMEOUT_S,
+        max_sessions: int = MAX_CONSOLE_SESSIONS,
+    ) -> None:
+        self._idle_s = idle_s
+        self._absolute_s = absolute_s
+        self._max_sessions = max_sessions
+        self._lock = threading.Lock()
+        # sid -> (realm, admin, created_at, last_seen)
+        self._entries: dict[str, tuple[str, str, float, float]] = {}
+
+    def issue(self, realm: str, admin: str) -> str:
+        now = _session_now()
+        sid = secrets.token_hex(16)
+        with self._lock:
+            self._purge_locked(now)
+            while len(self._entries) >= self._max_sessions:
+                oldest = min(self._entries, key=lambda k: self._entries[k][3])
+                self._entries.pop(oldest, None)
+            self._entries[sid] = (realm, admin, now, now)
+        return sid
+
+    def check(self, sid: str | None, *, realm: str, admin: str) -> str | None:
+        """Overi a prodlouzi relaci. Vraci `None` pri uspechu, jinak duvod."""
+        if not sid or not isinstance(sid, str):
+            return "missing"
+        now = _session_now()
+        with self._lock:
+            entry = self._entries.get(sid)
+            if entry is None:
+                return "revoked"
+            saved_realm, saved_admin, created_at, last_seen = entry
+            if saved_realm != realm or saved_admin != admin:
+                self._entries.pop(sid, None)
+                return "mismatch"
+            if now - created_at > self._absolute_s:
+                self._entries.pop(sid, None)
+                return "absolute_timeout"
+            if now - last_seen > self._idle_s:
+                self._entries.pop(sid, None)
+                return "idle_timeout"
+            self._entries[sid] = (saved_realm, saved_admin, created_at, now)
+            return None
+
+    def revoke(self, sid: str | None) -> None:
+        if not sid:
+            return
+        with self._lock:
+            self._entries.pop(sid, None)
+
+    def _purge_locked(self, now: float) -> None:
+        expired = [
+            k
+            for k, (_, _, created_at, last_seen) in self._entries.items()
+            if (now - created_at > self._absolute_s)
+            or (now - last_seen > self._idle_s)
+        ]
+        for k in expired:
+            self._entries.pop(k, None)
+
+
+def _hop_value(raw: str | None, hops: int) -> str | None:
+    if not raw or hops < 1:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) < hops:
+        return None
+    return parts[-hops]
+
+
+class _TrustedProxyMiddleware:
+    """Prijme X-Forwarded-{Prefix,Proto,Host} JEN od duveryhodne proxy.
+
+    `REMOTE_ADDR` zustava nedotceny, aby `resolve_origin` videl skutecny
+    socket peer. Podporuje nasazeni konzole na podceste (napr. `/access/`)
+    v single-origin rezimu za nginx (`X-Forwarded-Prefix: /access`).
+    """
+
+    def __init__(self, wsgi_app, cfg: ServiceConfig) -> None:
+        self._wsgi_app = wsgi_app
+        self._cfg = cfg
+
+    def __call__(self, environ, start_response):
+        peer = environ.get("REMOTE_ADDR", "")
+        if self._cfg.hops >= 1 and is_trusted_proxy(
+            peer, self._cfg.trusted_proxies
+        ):
+            env = dict(environ)
+            proto = _hop_value(
+                env.get("HTTP_X_FORWARDED_PROTO"), self._cfg.hops
+            )
+            if proto in ("http", "https"):
+                env["wsgi.url_scheme"] = proto
+            host = _hop_value(
+                env.get("HTTP_X_FORWARDED_HOST"), self._cfg.hops
+            )
+            if host and _SAFE_HOST.fullmatch(host):
+                env["HTTP_HOST"] = host
+            prefix = _hop_value(
+                env.get("HTTP_X_FORWARDED_PREFIX"), self._cfg.hops
+            )
+            if prefix:
+                norm = "/" + prefix.strip("/") if prefix.strip("/") else ""
+                if norm and _SAFE_PREFIX.fullmatch(norm):
+                    env["SCRIPT_NAME"] = norm
+                    path_info = env.get("PATH_INFO", "")
+                    if path_info == norm:
+                        env["PATH_INFO"] = "/"
+                    elif path_info.startswith(norm + "/"):
+                        env["PATH_INFO"] = path_info[len(norm):]
+            return self._wsgi_app(env, start_response)
+        return self._wsgi_app(environ, start_response)
 
 #: Kam smi `/lang` presmerovat: cesta na TOMTO serveru a nic jineho. Zacina
 #: jednim lomitkem, za nim nesmi byt druhe lomitko ani zpetne lomitko, a cela
@@ -41,9 +184,20 @@ _TEMPLATES = Path(__file__).parent / "templates"
 _LOCAL_PATH = re.compile(r"/(?![/\\])[\x21-\x5b\x5d-\x7e]*")
 
 
-def _local_target(target: str) -> str:
-    """`target`, je-li to cesta na tomto serveru; jinak uvodni stranka."""
-    return target if _LOCAL_PATH.fullmatch(target) else "/"
+def _local_target(target: str, script_root: str = "") -> str:
+    """`target`, je-li to cesta na tomto serveru; jinak uvodni stranka.
+
+    Bezi-li konzole pod prefixem (`SCRIPT_NAME`, napr. `/access`), `request.full_path`
+    prefix nenese - doplnime ho, aby prepnuti jazyka neuteklo z `/access` na `/`.
+    """
+    clean = target if _LOCAL_PATH.fullmatch(target) else "/"
+    if script_root:
+        if clean == script_root or clean.startswith(script_root + "/"):
+            return clean
+        if clean.startswith("/?" ):
+            return f"{script_root}/{clean[1:]}"
+        return f"{script_root}{clean}"
+    return clean
 
 
 #: Vychozi sirka okna auditu bez filtru - "nedavne udalosti", ne cela
@@ -164,14 +318,26 @@ def _realm_store_kwargs(cfg: ServiceConfig) -> dict[str, dict]:
     return kwargs
 
 
-def create_console_app(cfg: ServiceConfig):
+def create_console_app(
+    cfg: ServiceConfig, *, sessions: SessionRegistry | None = None
+):
     """Postav Flask aplikaci konzole nad realmy z `cfg`.
 
     Dalsi ukoly (prihlaseni, sprava lidi/skupin/aplikaci/spravcu, audit) na
     tuhle tovarnu stavi dal - pridavaji route a pouzivaji `login_required`.
     """
     flask = _require_flask()
+    from flask.sessions import SecureCookieSessionInterface
 
+    class _PrefixCookieSessionInterface(SecureCookieSessionInterface):
+        """Omezi cestu session cookie na `script_root` (napr. `/access`)."""
+
+        def get_cookie_path(self, app):
+            if flask.has_request_context() and flask.request.script_root:
+                return flask.request.script_root
+            return super().get_cookie_path(app)
+
+    registry = sessions if isinstance(sessions, SessionRegistry) else SessionRegistry()
     realms = _realm_store_kwargs(cfg)
 
     def _store_for(realm_name: str, actor: str) -> FileStore:
@@ -186,15 +352,21 @@ def create_console_app(cfg: ServiceConfig):
         )
 
     app = flask.Flask(__name__, template_folder=str(_TEMPLATES))
+    app.session_interface = _PrefixCookieSessionInterface()
+    app._session_registry = registry
+    app.wsgi_app = _TrustedProxyMiddleware(app.wsgi_app, cfg)
     log.adopt(app.logger)
     # Restart = odhlaseni vsech spravcu - zamer, ne nedopatreni. Zadne
     # tajemstvi se nikam neuklada, klic zije jen po dobu behu procesu.
     app.secret_key = secrets.token_hex(32)
     # HttpOnly je flaskovy vychozi stav - jen SameSite je potreba rict sami.
-    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-    # Vychozi False (viz config.py) - za TLS terminujici proxy si to
-    # provozovatel zapne (spec §3, konfigurace console_secure_cookie).
-    app.config["SESSION_COOKIE_SECURE"] = cfg.console_secure_cookie
+    app.config.update(
+        SESSION_COOKIE_SAMESITE="Lax",
+        # Vychozi False (viz config.py) - za TLS terminujici proxy si to
+        # provozovatel zapne (spec §3, konfigurace console_secure_cookie).
+        SESSION_COOKIE_SECURE=cfg.console_secure_cookie,
+        MAX_CONTENT_LENGTH=CONSOLE_MAX_CONTENT_LENGTH,
+    )
 
     def _translate(key: str) -> str:
         catalog = preklady.nacti(flask.session.get("lang", "cs"))
@@ -240,6 +412,15 @@ def create_console_app(cfg: ServiceConfig):
     def _translation_context():
         return {"t": _translate, "code_length": CODE_LENGTH}
 
+    @app.after_request
+    def _security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        if "Cache-Control" not in response.headers:
+            response.headers["Cache-Control"] = "private, no-cache"
+        return response
+
     def login_required(view):
         """Strazce relace: bez platne session presmeruje na `/login`.
 
@@ -251,9 +432,21 @@ def create_console_app(cfg: ServiceConfig):
         def wrapper(*args, **kwargs):
             realm_name = flask.session.get("realm")
             admin = flask.session.get("admin")
+            sid = flask.session.get("sid")
             if not admin or realm_name not in realms:
                 return flask.redirect(flask.url_for("_login_page"))
             store = _store_for(realm_name, actor=f"admin:{admin}")
+            session_problem = registry.check(
+                sid, realm=realm_name, admin=admin
+            )
+            if session_problem is not None:
+                if session_problem in ("idle_timeout", "absolute_timeout"):
+                    store.audit_event(
+                        kind="session", op="expired", actor=f"admin:{admin}",
+                        reason=session_problem,
+                    )
+                flask.session.clear()
+                return flask.redirect(flask.url_for("_login_page"))
             if admin not in store.admins():
                 # Spravce mezitim nekdo odebral (remove_admin) - bez tohohle
                 # by jeho jiz otevrena relace zustala plne funkcni az do
@@ -263,6 +456,7 @@ def create_console_app(cfg: ServiceConfig):
                 # konci BUDOUCI prihlaseni, ne roli; zabiti session by
                 # rozbilo tok odvolej-vlastni-token -> zobraz novy QR ->
                 # znovu sparuj.
+                registry.revoke(sid)
                 store.audit_event(
                     kind="session", op="evicted", actor=f"admin:{admin}",
                     reason="admin_removed",
@@ -301,7 +495,9 @@ def create_console_app(cfg: ServiceConfig):
         if to in ("cs", "en"):
             flask.session["lang"] = to
         next_url = flask.request.args.get("next", "")
-        return flask.redirect(_local_target(next_url))
+        return flask.redirect(
+            _local_target(next_url, script_root=flask.request.script_root)
+        )
 
     def _access_context() -> dict:
         """Odkud a cim se clovek diva - vypisuje se pod prihlasovacim formularem.
@@ -395,7 +591,13 @@ def create_console_app(cfg: ServiceConfig):
         # necekane klice) neprezije do prihlasene session - jen jazyk se
         # vedome prenese.
         lang = flask.session.get("lang", "cs")
+        old_sid = flask.session.get("sid")
+        if old_sid:
+            registry.revoke(old_sid)
+        sid = registry.issue(realm_name, name)
         flask.session.clear()
+        flask.session.permanent = False
+        flask.session["sid"] = sid
         flask.session["realm"] = realm_name
         flask.session["admin"] = name
         flask.session["lang"] = lang
@@ -406,6 +608,7 @@ def create_console_app(cfg: ServiceConfig):
     @login_required
     def _logout():
         verify_csrf()
+        registry.revoke(flask.session.get("sid"))
         flask.g.store.audit_event(
             kind="session", op="logout",
             actor=f"admin:{flask.session.get('admin')}",

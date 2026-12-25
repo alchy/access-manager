@@ -122,6 +122,27 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(line, ensure_ascii=False, sort_keys=False)
 
 
+def _escape_text_value(value) -> str:
+    """Escapuje ridici znaky v textovem logu, aby pole nevytvorilo novy radek."""
+    if value is None:
+        return "-"
+    raw = str(value)
+    out = []
+    for ch in raw:
+        code = ord(ch)
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 32 or code == 127:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 class TextFormatter(logging.Formatter):
     """Tyz obsah jako `JsonFormatter`, ale ctitelny bez `jq`."""
 
@@ -135,7 +156,7 @@ class TextFormatter(logging.Formatter):
             fields["exception"] = problem["exception"]
             fields["traceback"] = " < ".join(reversed(problem["traceback"]))
         body = " ".join(
-            "{}={}".format(key, "-" if value is None else value)
+            f"{key}={_escape_text_value(value)}"
             for key, value in fields.items()
         )
         head = f"{stamp} {record.levelname.lower()} {record.getMessage()}"

@@ -44,4 +44,9 @@ def resolve_origin(environ: dict, cfg) -> str:
     prvky = [p.strip() for p in surovy.split(",") if p.strip()]
     if not (1 <= cfg.hops <= len(prvky)):
         return peer
-    return prvky[-cfg.hops]
+    kandidat = prvky[-cfg.hops]
+    try:
+        ip_address(kandidat)
+    except ValueError:
+        return peer
+    return kandidat

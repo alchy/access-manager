@@ -38,6 +38,7 @@ from .audit import append_event
 from .principals import (
     AUTOMATIC_GROUPS,
     ISSUER,
+    MAX_NAME_LENGTH,
     PUBLIC,
     RESERVED_GROUPS,
     RETIRED_GROUPS,
@@ -282,10 +283,17 @@ class FileStore:
 
         Zdeformovane jmeno je "neznamy", ne vyjimka: kontrola deklarace ma
         vyjmenovat vsechno spatne najednou, ne spadnout na prvnim preklepu.
+        Tabulka skupin se nacte jednou pro cely davkovy dotaz.
         """
-        return sorted({str(p) for p in names if not self._principal_exists(str(p))})
+        groups = self._table()
+        return sorted({
+            str(p) for p in names
+            if not self._principal_exists(str(p), groups=groups)
+        })
 
-    def _principal_exists(self, principal: str) -> bool:
+    def _principal_exists(
+        self, principal: str, *, groups: dict | None = None
+    ) -> bool:
         # Automaticky principal existuje vzdycky, i kdyz ho zadna tabulka nenese.
         # Vyslouzily (`group:users`) UZ NE: ACL, ktere ho porad jmenuje, ma byt
         # vypsane jako neznamy principal, ne tise sedet na nikom.
@@ -300,7 +308,8 @@ class FileStore:
         except ValueError:
             return False
         if kind == "group":
-            return name in self._table()
+            table = self._table() if groups is None else groups
+            return name in table
         if kind == "user":
             return self._dir(USER_PREFIX, name).is_dir()
         return False
@@ -310,13 +319,18 @@ class FileStore:
 
         Neexistujici domov je duvod: sluzba se spatne pripojenym svazkem ma
         rict "nejsem", ne obsluhovat prazdno a vsem odpovidat `unknown_user`.
+        Cesta na hostiteli se do duvodu nevypisuje (verejny /readyz).
         """
         if not self.home.is_dir():
-            return f"uloziste neexistuje: {self.home}"
+            return "uloziste neexistuje"
         try:
             self._table()
         except (OSError, json.JSONDecodeError) as chyba:
             return f"{GROUPS} nejde precist: {chyba}"
+        try:
+            self._components_table()
+        except (OSError, json.JSONDecodeError) as chyba:
+            return f"{COMPONENTS} nejde precist: {chyba}"
         try:
             self.generation()
         except (OSError, ValueError) as chyba:
@@ -746,13 +760,14 @@ class FileStore:
         with _locked(self.home):
             doplneno = []
             for directory in sorted(self.home.glob(f"{USER_PREFIX}*")):
-                if not directory.is_dir() or (directory / "totp.secret").is_file():
+                if not directory.is_dir() or _usable_secret(
+                    directory / "totp.secret"
+                ):
                     continue
-                # Osireny QR z preruseneho revoke (nebo cizi zasah) by jinak
-                # srazil _pair na O_EXCL - viz pair().
+                # Osireny QR nebo prazdny totp.secret z preruseneho zapisu
+                # by jinak srazil _pair na FileExistsError - viz pair().
                 for artefakt in CREDENTIAL_ARTEFACTS:
-                    if artefakt != "totp.secret":
-                        (directory / artefakt).unlink(missing_ok=True)
+                    (directory / artefakt).unlink(missing_ok=True)
                 name = check_identity(directory.name[len(USER_PREFIX):])
                 doplneno.append(
                     self._pair(name, directory, role="member")
@@ -777,10 +792,13 @@ class FileStore:
             label = f"{ISSUER}:user:{name}"
             issuer = ISSUER
         uri = pyotp.TOTP(secret).provisioning_uri(name=label, issuer_name=issuer)
-        _write(directory / "totp.secret", secret)
+        # `totp.secret` se zapisuje az POSLEDNI: jeho pritomnost je znamkou
+        # dokonceneho zavedeni. Kdyby padl zapis QR/issued uprostred, nezustane
+        # ucet se zivym tajemstvim bez artefaktu k parovani.
         _write(directory / "totp.uri", uri)
         _write(directory / "totp.txt", _qr_text(uri))
         _write(directory / "totp.issued", str(int(time.time())))
+        _write(directory / "totp.secret", secret)
         return Enrolment(name=name, directory=directory, label=label, role=role)
 
     # == zapis: skupiny ====================================================
@@ -1140,18 +1158,15 @@ class FileStore:
             directory = self._dir(USER_PREFIX, name)
             if not directory.is_dir():
                 raise ValueError(f"uzivatel {name!r} neexistuje")
-            if (directory / "totp.secret").is_file():
+            if _usable_secret(directory / "totp.secret"):
                 raise ValueError(
                     f"uzivatel {name!r} uz tajemstvi ma; nejdriv revoke_credential - "
                     f"prepsani by ho zamklo ven"
                 )
-            # Osireny stav z preruseneho revoke (nebo cizi zasah): tajemstvi
-            # chybi, ale used.json/uri/txt patrici STAREMU tajemstvi tu jeste
-            # mohou lezet. Bez uklidu by _pair spadl na O_EXCL a nechal by
-            # pulku stareho QR vedle pulky noveho.
+            # Osireny stav z preruseneho revoke nebo prazdny totp.secret po
+            # prerusenem zapisu: uklidit artefakty pred novym _pair.
             for artefakt in CREDENTIAL_ARTEFACTS:
-                if artefakt != "totp.secret":
-                    (directory / artefakt).unlink(missing_ok=True)
+                (directory / artefakt).unlink(missing_ok=True)
             enrolment = self._pair(name, directory, role="member")
             self._bump_gen()
             self._audit(kind="write", actor=self.actor, op="pair", name=name)
@@ -1186,7 +1201,17 @@ class FileStore:
 
     def _require_not_last_admin(self, name: str) -> None:
         # Realm nesmi zustat bez spravy; zasah ma jen provozovatel na serveru.
-        if self.admins() == [name]:
+        # Pocitaji se jak vsichni spravci, tak spravci s pouzitelnym tajemstvim
+        # (aby jediny funkcni spravce neodstranil sam sebe jen proto, ze vedle
+        # nej lezi druhy ucet s odvolanym tokenem).
+        all_admins = self.admins()
+        usable_admins = [
+            admin_name
+            for admin_name in all_admins
+            if _usable_secret(self._dir(ADMIN_PREFIX, admin_name) / "totp.secret")
+            and not (self._dir(ADMIN_PREFIX, admin_name) / "disabled").exists()
+        ]
+        if all_admins == [name] or usable_admins == [name]:
             raise ValueError(
                 f"{name!r} je posledni spravce realmu; odebrat ho ani mu "
                 f"odvolat token nejde"
@@ -1259,18 +1284,15 @@ class FileStore:
             directory = self._dir(ADMIN_PREFIX, name)
             if not directory.is_dir():
                 raise ValueError(f"spravce {name!r} neexistuje")
-            if (directory / "totp.secret").is_file():
+            if _usable_secret(directory / "totp.secret"):
                 raise ValueError(
                     f"spravce {name!r} uz tajemstvi ma; nejdriv "
                     f"revoke_admin_credential - prepsani by ho zamklo ven"
                 )
-            # Osireny stav z preruseneho revoke (nebo cizi zasah): tajemstvi
-            # chybi, ale used.json/uri/txt patrici STAREMU tajemstvi tu jeste
-            # mohou lezet. Bez uklidu by _pair spadl na O_EXCL a nechal by
-            # pulku stareho QR vedle pulky noveho.
+            # Osireny stav z preruseneho revoke nebo prazdny totp.secret po
+            # prerusenem zapisu: uklidit artefakty pred novym _pair.
             for artefakt in CREDENTIAL_ARTEFACTS:
-                if artefakt != "totp.secret":
-                    (directory / artefakt).unlink(missing_ok=True)
+                (directory / artefakt).unlink(missing_ok=True)
             enrolment = self._pair(name, directory, role="admin")
             self._bump_gen()
             self._audit(kind="write", actor=self.actor, op="pair_admin", name=name)
@@ -1439,30 +1461,49 @@ def _descendants(table: dict, start: str) -> set[str]:
 
 
 def _write(path: Path, text: str) -> None:
-    """Zapis s pravy 0600 uz pri VZNIKU souboru.
+    """Atomicky zapis noveho souboru s pravy 0600 (selze kdyz uz existuje).
 
-    Kdyby se prava nastavovala az po zapisu, existuje okamzik, kdy je
-    tajemstvi citelne komukoli - kratky, ale skutecny.
+    Pise se do docasneho souboru s 0600 a na cil se pripoji `os.link`: cilovy
+    soubor se tak na disku NIKDY neobjevi prazdny nebo napul zapsany, a stejne
+    jako `O_EXCL` selze na `FileExistsError`, pokud cil mezitim vznikl.
     """
-    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE)
-    with os.fdopen(handle, "w", encoding="utf-8") as out:
-        out.write(text if text.endswith("\n") else text + "\n")
-    os.chmod(path, FILE_MODE)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+    handle = os.open(tmp, flags, FILE_MODE)
+    try:
+        os.fchmod(handle, FILE_MODE)
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            handle = -1
+            out.write(text if text.endswith("\n") else text + "\n")
+        os.link(tmp, path)
+    finally:
+        if handle != -1:
+            os.close(handle)
+        tmp.unlink(missing_ok=True)
 
 
 def _replace(path: Path, text: str) -> None:
     """Prepis souboru atomicky.
 
-    Pres docasny soubor a prejmenovani: prerusenym zapisem do `groups.json` by
-    se ztratilo clenstvi vsech, a poznalo by se to az tim, ze nikdo nikam
-    nesmi.
+    Pres unikatni docasny soubor a prejmenovani: prerusenym zapisem do
+    `groups.json` by se ztratilo clenstvi vsech, a poznalo by se to az tim,
+    ze nikdo nikam nesmi.
     """
-    tmp = path.with_name(path.name + ".tmp")
-    handle = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
-    with os.fdopen(handle, "w", encoding="utf-8") as out:
-        out.write(text if text.endswith("\n") else text + "\n")
-    os.chmod(tmp, FILE_MODE)
-    os.replace(tmp, path)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+    handle = os.open(tmp, flags, FILE_MODE)
+    try:
+        os.fchmod(handle, FILE_MODE)
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            handle = -1
+            out.write(text if text.endswith("\n") else text + "\n")
+        os.replace(tmp, path)
+    finally:
+        if handle != -1:
+            os.close(handle)
+        tmp.unlink(missing_ok=True)
 
 
 def _qr_text(uri: str) -> str:
@@ -1669,19 +1710,24 @@ def _stejna_sit(origin: str, mezi):
 
 
 def _check_component_name(name: str) -> str:
-    """Jmeno komponenty: nepruhledne, bez bileho mista a rizicich znaku.
+    """Jmeno komponenty: nepruhledne, bez lomitka, bileho mista a ridicich znaku.
 
-    Neni to cesta - jen opaque jmeno. Musi byt neprazdne, bez bileho mista
-    a bez rizicich znaku.
+    Neni to cesta - s lomitkem by komponenta nesla v konzoli odvolat pres
+    `/applications/<name>/revoke`. Plati stejny strop delky jako u identit.
     """
     text = str(name).strip()
     if not text:
         raise ValueError("jmeno komponenty nesmi byt prazdne")
-    # Kontrola na bile znaky a rizici znaky
+    if len(text) > MAX_NAME_LENGTH:
+        raise ValueError(
+            f"neplatne jmeno komponenty: delka presahuje {MAX_NAME_LENGTH} znaku"
+        )
+    if text in {".", ".."}:
+        raise ValueError(f"neplatne jmeno komponenty {name!r}")
     for c in text:
-        if c.isspace() or ord(c) < 32:
+        if c.isspace() or ord(c) < 32 or ord(c) == 127 or c in {"/", "\\"}:
             raise ValueError(
-                f"neplatne jmeno komponenty {name!r}: nesmi obsahovat bile znaky "
-                f"nebo rizici znaky"
+                f"neplatne jmeno komponenty {name!r}: nesmi obsahovat lomitka, "
+                f"bile znaky nebo ridici znaky"
             )
     return text

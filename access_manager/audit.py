@@ -18,6 +18,23 @@ ADRESAR = "audit"
 MODE = 0o600
 
 
+def _event_day(event: dict) -> datetime:
+    """Den souboru podle razitka udalosti `t` (v UTC), jinak aktualni UTC.
+
+    Kdyby si den bral vlastni `datetime.now(UTC)`, udalost na prelomu pulnoci
+    UTC by skoncila v souboru vedlejsiho dne nez rika jeji pole `t`.
+    """
+    raw = event.get("t")
+    if isinstance(raw, str):
+        try:
+            parsed = datetime.fromisoformat(raw)
+            if parsed.tzinfo is not None:
+                return parsed.astimezone(UTC)
+        except ValueError:
+            pass
+    return datetime.now(UTC)
+
+
 def append_event(root, event: dict, retention_days: int) -> None:
     adresar = Path(root) / ADRESAR
     zalozili_jsme = not adresar.exists()
@@ -26,13 +43,15 @@ def append_event(root, event: dict, retention_days: int) -> None:
         # mode= u mkdir podleha umask; chmod je nezavisly na nem. Cizi
         # (jiz existujici) adresar tim nepresahujeme.
         os.chmod(adresar, 0o700)
-    dnes = datetime.now(UTC)
+    dnes = _event_day(event)
     cil = adresar / f"{dnes:%Y-%m-%d}.jsonl"
     if not cil.exists():
         _prune(adresar, retention_days)
     radek = json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
-    handle = os.open(cil, os.O_WRONLY | os.O_CREAT | os.O_APPEND, MODE)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    handle = os.open(cil, flags, MODE)
     try:
+        os.fchmod(handle, MODE)
         os.write(handle, radek.encode("utf-8"))
     finally:
         os.close(handle)

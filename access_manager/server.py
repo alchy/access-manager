@@ -23,7 +23,11 @@ from pathlib import Path
 from . import log
 from .config import ServiceConfig, load_config, throttle_kwargs
 from .files import FileStore
-from .konzole.app import create_console_app
+from .konzole.app import (
+    CONSOLE_MAX_CONTENT_LENGTH,
+    SessionRegistry,
+    create_console_app,
+)
 from .origin import resolve_origin
 from .principals import Component, check_realm
 from .realms import realm_root, reconcile
@@ -32,6 +36,11 @@ from .wire import group_to_wire, user_to_wire, verdict_to_wire
 #: Provozni cesty projdou bez klice - jinak by si /healthz nemohl overit
 #: zivotnost sam orchestrator bez tajemstvi.
 _OPERATIONAL_PATHS = frozenset({"/healthz", "/readyz", "/v1/version"})
+
+#: Stropy velikosti pozadavku a davkovych dotazu na API.
+API_MAX_CONTENT_LENGTH = 256 * 1024
+MAX_PRINCIPALS_CHECK = 4096
+MAX_KEY_CACHE_ENTRIES = 1024
 
 
 def _require_server():
@@ -84,11 +93,14 @@ def _component_for_key(stores: dict, key: str, cache: dict):
     zasah = cache.get(key)
     if zasah is not None:
         realm, komponenta, gen = zasah
-        if stores[realm].generation() == gen:
+        if realm in stores and stores[realm].generation() == gen:
             return realm, komponenta
+        cache.pop(key, None)
     for realm, store in stores.items():
         komponenta = store.component_for_key(key)
         if komponenta is not None:
+            if len(cache) >= MAX_KEY_CACHE_ENTRIES:
+                cache.clear()
             cache[key] = (realm, komponenta, store.generation())
             return realm, komponenta
     return None, None
@@ -141,7 +153,11 @@ def _prenacti(conf_dir: Path, api: _Prepinac, konzole: _Prepinac) -> None:
         log.info("enrolment_issued", path=str(z.directory / "totp.txt"))
 
     novy_api = create_app(cfg)
-    nova_konzole = create_console_app(cfg)
+    stary_registr = getattr(konzole.aktualni(), "_session_registry", None)
+    nova_konzole = create_console_app(
+        cfg,
+        sessions=stary_registr if isinstance(stary_registr, SessionRegistry) else None,
+    )
 
     # Relace konzole prezije RELOAD, ale ne RESTART - a je to zamer.
     # create_console_app si generuje novy secret_key, takze bez tohohle
@@ -222,7 +238,24 @@ def create_app(cfg: ServiceConfig):
     cache: dict[str, tuple[str, Component, int]] = {}
 
     app = flask.Flask(__name__)
+    app.config.update(MAX_CONTENT_LENGTH=API_MAX_CONTENT_LENGTH)
     log.adopt(app.logger)
+
+    @app.errorhandler(404)
+    def _not_found(_err):
+        return flask.jsonify({"error": "not_found"}), 404
+
+    @app.errorhandler(405)
+    def _method_not_allowed(_err):
+        return flask.jsonify({"error": "method_not_allowed"}), 405
+
+    @app.errorhandler(413)
+    def _payload_too_large(_err):
+        return flask.jsonify({"error": "payload_too_large"}), 413
+
+    @app.errorhandler(500)
+    def _internal_error(_err):
+        return flask.jsonify({"error": "internal_error"}), 500
 
     @app.before_request
     def _security_pipeline():
@@ -267,6 +300,8 @@ def create_app(cfg: ServiceConfig):
 
     @app.after_request
     def _audit_pozadavku(odpoved):
+        odpoved.headers.setdefault("Cache-Control", "no-store")
+        odpoved.headers.setdefault("X-Content-Type-Options", "nosniff")
         # Kazdy pozadavek s platnym klicem z povolene adresy = PRAVE JEDEN
         # radek v auditu realmu. Aplikace tim ma v auditu tutez vahu jako
         # clovek: "kdy a odkud se ten klic naposledy pouzil" se cte stejne
@@ -346,6 +381,8 @@ def create_app(cfg: ServiceConfig):
         if not isinstance(telo, dict) or not isinstance(
             telo.get("principals"), list
         ):
+            return _bad_request()
+        if len(telo["principals"]) > MAX_PRINCIPALS_CHECK:
             return _bad_request()
         return flask.jsonify(
             {"unknown": flask.g.store.unknown_principals(telo["principals"])}
@@ -482,6 +519,7 @@ def main(argv=None):
             host=console_host,
             port=console_port,
             clear_untrusted_proxy_headers=False,
+            max_request_body_size=CONSOLE_MAX_CONTENT_LENGTH,
         )
 
     # Konzole je demon - kdyz spadne API (hlavni vlakno), proces skonci
@@ -497,6 +535,7 @@ def main(argv=None):
         host=api_host,
         port=api_port,
         clear_untrusted_proxy_headers=False,
+        max_request_body_size=API_MAX_CONTENT_LENGTH,
     )
 
 
