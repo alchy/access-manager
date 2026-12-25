@@ -45,6 +45,8 @@ SuccessExitStatus=143
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
+MemoryMax=512M
+TasksMax=128
 
 RestrictSUIDSGID=yes
 Delegate=yes

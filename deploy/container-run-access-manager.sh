@@ -101,8 +101,6 @@ set -- \
     --publish "$BIND:$API_PORT:22000" \
     --publish "$BIND:$CONSOLE_PORT:22001" \
     --userns "keep-id:uid=1000,gid=1000" \
-    --pids-limit "$PIDS_LIMIT" \
-    --memory "$MEMORY_LIMIT" \
     --volume "$CONF:/etc/access-manager/conf.d:ro,Z,nosuid,nodev,noexec" \
     --volume "$DATA:/var/lib/access-manager:Z,nosuid,nodev,noexec" \
     --log-driver k8s-file \
@@ -113,6 +111,15 @@ set -- \
     --security-opt no-new-privileges \
     --read-only \
     --tmpfs /tmp:rw,noexec,nosuid,size=32m
+
+# V system.slice (systemovy systemd unit s --cgroup-manager cgroupfs) hlida limity
+# samotna systemd jednotka (MemoryMax=512M, TasksMax=128); crun by v system.slice
+# narazil na root-owned nadrazenou skupinu. V user slice (CGROUP_MANAGER=systemd)
+# predame limity i primo podmanu.
+if [ "$CGROUP_MANAGER" = "systemd" ]; then
+    [ -z "$PIDS_LIMIT" ] || set -- "$@" --pids-limit "$PIDS_LIMIT"
+    [ -z "$MEMORY_LIMIT" ] || set -- "$@" --memory "$MEMORY_LIMIT"
+fi
 
 [ -z "$TZ_ZONA" ] || set -- "$@" --env "TZ=$TZ_ZONA"
 [ "$FOREGROUND" -eq 1 ] || set -- "$@" --detach
